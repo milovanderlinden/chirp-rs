@@ -1,0 +1,12 @@
+[package]
+name = "chirp-drivers"
+description = "Radio drivers for chirp-rs, ported from CHIRP"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+chirp-core.workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true

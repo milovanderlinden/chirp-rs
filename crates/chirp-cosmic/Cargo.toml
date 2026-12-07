@@ -1,0 +1,20 @@
+[package]
+name = "chirp-cosmic"
+description = "COSMIC desktop frontend for chirp-rs"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[[bin]]
+name = "chirp-cosmic"
+path = "src/main.rs"
+
+[dependencies]
+# The only chirp crate a frontend may use. See ARCHITECTURE.md.
+chirp-session = { path = "../chirp-session" }
+url = "2"
+
+[dependencies.libcosmic]
+git = "https://github.com/pop-os/libcosmic.git"
+features = ["about", "xdg-portal"]

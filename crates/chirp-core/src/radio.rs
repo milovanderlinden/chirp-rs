@@ -25,7 +25,7 @@ pub struct Prompts {
 }
 
 /// A radio backed by a memory image (CHIRP's `CloneModeRadio`).
-pub trait Radio {
+pub trait Radio: Send {
     fn info(&self) -> &'static ModelInfo;
     fn features(&self) -> RadioFeatures;
     fn get_memory(&self, number: u32) -> Result<Memory>;

@@ -1,0 +1,21 @@
+[package]
+name = "chirp-session"
+description = "Frontend-agnostic application layer for chirp-rs (no UI toolkit dependencies)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+# Rule: this crate must never depend on a UI toolkit (libcosmic, iced, gtk,
+# qt, egui, ...). Frontends depend on it, never the other way round.
+# tools/check-isolation.sh enforces this in CI.
+
+[features]
+default = ["serial"]
+serial = ["chirp-core/serial"]
+
+[dependencies]
+chirp-core.workspace = true
+chirp-drivers.workspace = true
+
+[dev-dependencies]
+tempfile = "3"

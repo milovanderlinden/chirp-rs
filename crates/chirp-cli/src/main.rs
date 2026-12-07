@@ -6,8 +6,9 @@ use std::path::{Path, PathBuf};
 use anyhow::{bail, Context, Result};
 use clap::{Args, Parser, Subcommand};
 
-use chirp_core::transport::SerialTransport;
-use chirp_core::{format_freq, parse_freq, Memory, PowerLevel, Progress, Radio};
+use chirp_session::{
+    format_freq, parse_freq, CloneJob, JobOutcome, Memory, PowerLevel, Progress, Session,
+};
 
 #[derive(Parser)]
 #[command(
@@ -153,8 +154,8 @@ fn progress_bar() -> impl FnMut(&Progress) {
     }
 }
 
-fn open(path: &Path) -> Result<Box<dyn Radio>> {
-    chirp_drivers::open_image(path).with_context(|| format!("opening {}", path.display()))
+fn open(path: &Path) -> Result<Session> {
+    Session::open(path).with_context(|| format!("opening {}", path.display()))
 }
 
 fn confirm(question: &str) -> Result<bool> {
@@ -168,7 +169,7 @@ fn confirm(question: &str) -> Result<bool> {
 fn run(cli: Cli) -> Result<()> {
     match cli.cmd {
         Cmd::Models => {
-            for m in chirp_drivers::models() {
+            for m in chirp_session::models() {
                 let aliases: Vec<String> =
                     m.aliases.iter().map(|(v, n)| format!("{v} {n}")).collect();
                 if aliases.is_empty() {
@@ -179,7 +180,7 @@ fn run(cli: Cli) -> Result<()> {
             }
         }
         Cmd::Ports => {
-            let ports = chirp_core::transport::list_ports();
+            let ports = chirp_session::serial_ports();
             if ports.is_empty() {
                 out!("no serial ports found (is the cable plugged in?)");
             }
@@ -196,20 +197,22 @@ fn run(cli: Cli) -> Result<()> {
             if output.exists() && !force {
                 bail!("{} exists; use --force to overwrite", output.display());
             }
-            let info = chirp_drivers::find_model(&model)?;
-            let mut t = SerialTransport::open(&port).with_context(|| format!("opening {port}"))?;
+            let info = chirp_session::find_model(&model)?;
             eprintln!("Downloading from {} on {port}...", info.full_name());
-            let radio = (info.download)(&mut t, &mut progress_bar())?;
+            let job = CloneJob::download(info, &port).with_context(|| format!("opening {port}"))?;
+            let JobOutcome::Downloaded(mut session) = job.wait(progress_bar())? else {
+                bail!("unexpected job result");
+            };
             eprintln!();
-            radio.save(&output)?;
-            let used = radio.memories()?.iter().filter(|m| !m.empty).count();
+            session.save_as(&output)?;
+            let used = session.memories()?.iter().filter(|m| !m.empty).count();
             out!("Saved {} ({used} channels in use)", output.display());
             out!("Tip: keep an unedited copy of this first download as a backup.");
         }
         Cmd::Upload { port, image, yes } => {
-            let radio = open(&image)?;
-            let info = radio.info();
-            if let Some(p) = radio.prompts().pre_upload {
+            let session = open(&image)?;
+            let info = session.model();
+            if let Some(p) = session.radio().prompts().pre_upload {
                 eprintln!("{p}");
             }
             if !yes
@@ -221,15 +224,16 @@ fn run(cli: Cli) -> Result<()> {
             {
                 bail!("aborted");
             }
-            let mut t = SerialTransport::open(&port).with_context(|| format!("opening {port}"))?;
-            radio.upload(&mut t, &mut progress_bar())?;
+            let job =
+                CloneJob::upload(&session, &port).with_context(|| format!("opening {port}"))?;
+            job.wait(progress_bar())?;
             eprintln!();
             out!("Upload complete");
         }
         Cmd::Info { image } => {
             let radio = open(&image)?;
             let f = radio.features();
-            let info = radio.info();
+            let info = radio.model();
             out!("Model:     {}", info.full_name());
             out!(
                 "Channels:  {}..={} ({} in use)",
@@ -250,7 +254,7 @@ fn run(cli: Cli) -> Result<()> {
                 .collect();
             out!("Power:     {}", pw.join(", "));
             out!("Name len:  {}", f.valid_name_length);
-            if let Some(v) = radio.image().meta_str("chirp_version") {
+            if let Some(v) = radio.radio().image().meta_str("chirp_version") {
                 out!("Saved by:  {v}");
             }
         }
@@ -296,15 +300,19 @@ fn run(cli: Cli) -> Result<()> {
             }
         }
         Cmd::Export { image, output } => {
-            let radio = open(&image)?;
-            let mems: Vec<Memory> = radio.memories()?.into_iter().filter(|m| !m.empty).collect();
-            let file = std::fs::File::create(&output)?;
-            if output.extension().is_some_and(|e| e == "json") {
-                serde_json::to_writer_pretty(file, &mems)?;
+            let session = open(&image)?;
+            let n = if output.extension().is_some_and(|e| e == "json") {
+                let mems: Vec<Memory> = session
+                    .memories()?
+                    .into_iter()
+                    .filter(|m| !m.empty)
+                    .collect();
+                serde_json::to_writer_pretty(std::fs::File::create(&output)?, &mems)?;
+                mems.len()
             } else {
-                chirp_core::csv::write_csv(file, &mems)?;
-            }
-            out!("Exported {} channels to {}", mems.len(), output.display());
+                session.export_csv(&output)?
+            };
+            out!("Exported {n} channels to {}", output.display());
         }
         Cmd::Import {
             image,
@@ -312,44 +320,29 @@ fn run(cli: Cli) -> Result<()> {
             output,
             replace,
         } => {
-            let mut radio = open(&image)?;
-            let levels = radio.features().valid_power_levels;
-            let file =
-                std::fs::File::open(&csv).with_context(|| format!("opening {}", csv.display()))?;
-            let mems = chirp_core::csv::read_csv(file, &levels)?;
-            let mut errors = Vec::new();
-            let mut seen = std::collections::BTreeSet::new();
-            for m in &mems {
-                seen.insert(m.number);
-                if let Err(e) = radio.set_memory(m) {
-                    errors.push(e.to_string());
-                }
+            let mut session = open(&image)?;
+            let report = session
+                .import_csv(&csv, replace)
+                .with_context(|| format!("importing {}", csv.display()))?;
+            for (n, why) in &report.skipped {
+                eprintln!("skipped {n}: {why}");
             }
-            if replace {
-                let (lo, hi) = radio.features().memory_bounds;
-                for n in (lo..=hi).filter(|n| !seen.contains(n)) {
-                    radio.erase_memory(n)?;
-                }
+            match output {
+                Some(o) => session.save_as(&o)?,
+                None => session.save()?,
             }
-            for e in &errors {
-                eprintln!("skipped: {e}");
-            }
-            let out = output.unwrap_or(image);
-            radio.save(&out)?;
             out!(
-                "Imported {} of {} channels into {}",
-                mems.len() - errors.len(),
-                mems.len(),
-                out.display()
+                "Imported {} channels ({} skipped) into {}",
+                report.imported,
+                report.skipped.len(),
+                session.path().unwrap().display()
             );
         }
         Cmd::Set(a) => set_channel(*a)?,
         Cmd::Erase { image, locations } => {
-            let mut radio = open(&image)?;
-            for n in &locations {
-                radio.erase_memory(*n)?;
-            }
-            radio.save(&image)?;
+            let mut session = open(&image)?;
+            session.erase(&locations)?;
+            session.save()?;
             out!("Erased {} channel(s)", locations.len());
         }
     }
@@ -357,7 +350,7 @@ fn run(cli: Cli) -> Result<()> {
 }
 
 fn tone_summary(m: &Memory) -> String {
-    use chirp_core::ToneMode::*;
+    use chirp_session::ToneMode::*;
     match m.tmode {
         Tone => format!("{:.1}", m.rtone),
         Tsql => format!("{:.1}", m.ctone),
@@ -389,7 +382,7 @@ fn tone_summary(m: &Memory) -> String {
 
 fn set_channel(a: SetArgs) -> Result<()> {
     let mut radio = open(&a.image)?;
-    let mut m = radio.get_memory(a.location)?;
+    let mut m = radio.memory(a.location)?;
     if m.empty {
         m = Memory::new(a.location);
         m.power = radio.features().valid_power_levels.first().cloned();
@@ -448,11 +441,11 @@ fn set_channel(a: SetArgs) -> Result<()> {
         m.extra.insert(k.to_string(), v.to_string());
     }
     // The TSQL tone lives in ctone; make `--tmode TSQL --rtone X` do what users expect.
-    if m.tmode == chirp_core::ToneMode::Tsql && a.rtone.is_some() && a.ctone.is_none() {
+    if m.tmode == chirp_session::ToneMode::Tsql && a.rtone.is_some() && a.ctone.is_none() {
         m.ctone = m.rtone;
     }
-    radio.set_memory(&m)?;
-    radio.save(&a.image)?;
+    radio.set_memory(m.clone())?;
+    radio.save()?;
     out!(
         "Channel {} set: {} {}",
         m.number,

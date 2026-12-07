@@ -18,6 +18,8 @@ pub enum Error {
     Validation { number: u32, problems: Vec<String> },
     #[error("memory location {0} is out of range")]
     OutOfRange(u32),
+    #[error("cancelled")]
+    Cancelled,
     #[error("unknown radio model: {0}")]
     UnknownModel(String),
     #[error(transparent)]

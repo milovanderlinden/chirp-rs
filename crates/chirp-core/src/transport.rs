@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use crate::Result;
 
-pub trait Transport {
+pub trait Transport: Send {
     /// Sets line speed and read timeout (8N1 is assumed).
     fn configure(&mut self, baud: u32, timeout: Duration) -> Result<()>;
     fn write_all(&mut self, data: &[u8]) -> Result<()>;

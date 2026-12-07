@@ -10,8 +10,7 @@ name = "rchirp"
 path = "src/main.rs"
 
 [dependencies]
-chirp-core.workspace = true
-chirp-drivers.workspace = true
+chirp-session = { path = "../chirp-session" }
 clap.workspace = true
 anyhow.workspace = true
 serde_json.workspace = true
